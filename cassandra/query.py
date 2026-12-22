@@ -22,8 +22,10 @@ queries.
 
 from collections import namedtuple
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 import re
 import struct
+import sys
 import time
 import warnings
 
@@ -65,6 +67,11 @@ def _clean_column_name(name):
         clean = NON_ALPHA_REGEX.sub("_", START_BADCHAR_REGEX.sub("", END_BADCHAR_REGEX.sub("", name)))
         _clean_name_cache[name] = clean
         return clean
+
+
+@lru_cache(maxsize=1024)
+def _row_class(colnames, module):
+    return namedtuple('Row', map(_clean_column_name, colnames), module=module)
 
 
 def tuple_factory(colnames, rows):
@@ -115,11 +122,12 @@ def named_tuple_factory(colnames, rows):
     .. versionchanged:: 2.0.0
         moved from ``cassandra.decoder`` to ``cassandra.query``
     """
-    clean_column_names = map(_clean_column_name, colnames)
     try:
-        Row = namedtuple('Row', clean_column_names)
+        # match namedtuple's default module lookup (caller's module when this module is Cython-compiled)
+        module = sys._getframe().f_globals.get('__name__', '__main__')
+        Row = _row_class(tuple(colnames), module)
     except Exception:
-        clean_column_names = list(map(_clean_column_name, colnames))  # create list because py3 map object will be consumed by first attempt
+        clean_column_names = list(map(_clean_column_name, colnames))
         log.warning("Failed creating named tuple for results with column names %s (cleaned: %s) "
                     "(see Python 'namedtuple' documentation for details on name rules). "
                     "Results will be returned with positional names. "
@@ -128,7 +136,7 @@ def named_tuple_factory(colnames, rows):
                     (colnames, clean_column_names))
         Row = namedtuple('Row', _sanitize_identifiers(clean_column_names))
 
-    return [Row(*row) for row in rows]
+    return list(map(Row._make, rows))
 
 
 def dict_factory(colnames, rows):
