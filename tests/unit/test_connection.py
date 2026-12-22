@@ -23,7 +23,8 @@ from cassandra import OperationTimedOut
 from cassandra.cluster import Cluster
 from cassandra.connection import (Connection, HEADER_DIRECTION_TO_CLIENT, ProtocolError,
                                   locally_supported_compressions, ConnectionHeartbeat, _Frame, Timer, TimerManager,
-                                  ConnectionException, DefaultEndPoint)
+                                  ConnectionException, DefaultEndPoint,
+                                  segment_codec_lz4, segment_codec_no_compression)
 from cassandra.marshal import uint8_pack, uint32_pack, int32_pack
 from cassandra.protocol import (write_stringmultimap, write_int, write_string,
                                 SupportedMessage, ProtocolHandler)
@@ -72,6 +73,21 @@ class ConnectionTest(unittest.TestCase):
 
     def make_msg(self, header, body=""):
         return header + uint32_pack(len(body)) + body
+
+    def make_checksumming_connection(self, codec):
+        c = self.make_connection()
+        c._enable_checksumming()
+        c._segment_codec = codec
+        c.defunct = Mock()
+        received = []
+        c.process_msg = lambda frame, body: received.append((frame.stream, body))
+        return c, received
+
+    def make_segment(self, codec, *messages):
+        buf = BytesIO()
+        codec.encode(buf, b''.join(self.make_msg(self.make_header_prefix(SupportedMessage, version=5, stream_id=stream_id), body)
+                                   for stream_id, body in messages))
+        return buf.getvalue()
 
     def test_connection_endpoint(self):
         endpoint = DefaultEndPoint('1.2.3.4')
@@ -122,6 +138,29 @@ class ConnectionTest(unittest.TestCase):
         c.defunct.assert_called_once_with(ANY)
         args, kwargs = c.defunct.call_args
         self.assertIsInstance(args[0], ProtocolError)
+
+    def test_read_ending_inside_segment(self):
+        self._check_read_ending_inside_segment(segment_codec_no_compression)
+
+    @unittest.skipUnless(segment_codec_lz4, 'lz4 not installed')
+    def test_read_ending_inside_segment_with_compression(self):
+        self._check_read_ending_inside_segment(segment_codec_lz4)
+
+    def _check_read_ending_inside_segment(self, codec):
+        # with compression, b'b' * 50 compresses while b'body' is sent uncompressed
+        for body in (b'b' * 50, b'body'):
+            segment = self.make_segment(codec, (1, body))
+            for split in range(1, len(segment)):
+                with self.subTest(body=body, split=split):
+                    c, received = self.make_checksumming_connection(codec)
+                    c._iobuf.write(segment[:split])
+                    c.process_io_buffer()
+                    self.assertEqual(received, [])
+
+                    c._iobuf.write(segment[split:])
+                    c.process_io_buffer()
+                    c.defunct.assert_not_called()
+                    self.assertEqual(received, [(1, body)])
 
     def test_unsupported_cql_version(self, *args):
         c = self.make_connection()
