@@ -36,7 +36,7 @@ cdef inline tuple tuple_new(Py_ssize_t n):
     """Allocate a new tuple object"""
     return PyTuple_New(n)
 
-cdef inline void tuple_set(tuple tup, Py_ssize_t idx, object item):
+cdef inline void tuple_set(tuple tup, Py_ssize_t idx, object item) noexcept:
     """Insert new object into tuple. No item must have been set yet."""
     # PyTuple_SET_ITEM steals a reference, so we need to INCREF
     Py_INCREF(item)

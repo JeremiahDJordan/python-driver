@@ -26,7 +26,7 @@ from cassandra.tuple cimport tuple_new, tuple_set
 
 import socket
 from decimal import Decimal
-from uuid import UUID
+from uuid import UUID, SafeUUID
 
 from cassandra import cqltypes
 from cassandra import util
@@ -69,9 +69,25 @@ cdef class DesDecimalType(Deserializer):
         return Decimal('%de%d' % (unscaled, -scale))
 
 
+cdef object _uuid_new = UUID.__new__
+cdef object _set_attribute = object.__setattr__
+cdef object _uuid_safety_unknown = SafeUUID.unknown
+
+cdef uuid_from_buffer(Buffer *buf):
+    cdef bytes byts = to_bytes(buf)
+    if buf.size != 16:
+        return UUID(bytes=byts)  # let UUID raise ValueError
+
+    # bypass UUID.__init__ for speed; object.__setattr__ is needed because UUID is immutable
+    value = _uuid_new(UUID)
+    _set_attribute(value, 'int', int.from_bytes(byts, 'big'))
+    _set_attribute(value, 'is_safe', _uuid_safety_unknown)
+    return value
+
+
 cdef class DesUUIDType(Deserializer):
     cdef deserialize(self, Buffer *buf, int protocol_version):
-        return UUID(bytes=to_bytes(buf))
+        return uuid_from_buffer(buf)
 
 
 cdef class DesBooleanType(Deserializer):
@@ -90,7 +106,7 @@ cdef class DesAsciiType(Deserializer):
     cdef deserialize(self, Buffer *buf, int protocol_version):
         if buf.size == 0:
             return ""
-        return to_bytes(buf).decode('ascii')
+        return buf.ptr[:buf.size].decode('ascii')
 
 
 cdef class DesFloatType(Deserializer):
@@ -175,8 +191,7 @@ cdef class DesUTF8Type(Deserializer):
     cdef deserialize(self, Buffer *buf, int protocol_version):
         if buf.size == 0:
             return ""
-        cdef val = to_bytes(buf)
-        return val.decode('utf8')
+        return buf.ptr[:buf.size].decode('utf8')
 
 
 cdef class DesVarcharType(DesUTF8Type):
@@ -480,7 +495,9 @@ cpdef Deserializer find_deserializer(cqltype):
     """Find a deserializer for a cqltype"""
     name = 'Des' + cqltype.__name__
 
-    if name in globals():
+    if cqltype is cqltypes.TimeUUIDType:
+        cls = DesUUIDType
+    elif name in globals():
         cls = classes[name]
     elif issubclass(cqltype, cqltypes.ListType):
         cls = DesListType

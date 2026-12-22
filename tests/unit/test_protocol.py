@@ -14,12 +14,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import pickle
 import unittest
+import uuid
+from io import BytesIO
 
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
-from cassandra import ProtocolVersion, UnsupportedOperation
+from cassandra import DriverException, ProtocolVersion, UnsupportedOperation
+from cassandra.cython_deps import HAVE_CYTHON
+from cassandra.cqltypes import TimeUUIDType, UserType, UTF8Type, UUIDType
 from cassandra.protocol import (
+    ProtocolHandler, ResultMessage, write_int, write_value,
     PrepareMessage, QueryMessage, ExecuteMessage, UnsupportedOperation,
     _PAGING_OPTIONS_FLAG, _WITH_SERIAL_CONSISTENCY_FLAG,
     _PAGE_SIZE_FLAG, _WITH_PAGING_STATE_FLAG,
@@ -229,3 +235,41 @@ class MessageTest(unittest.TestCase):
              (b'\x00\x03',),
              (b'\x00\x00\x00\x80',), (b'\x00\x02',), (b'ks',))
         )
+
+
+class DecodeUUIDTest(unittest.TestCase):
+
+    def decode(self, cqltype, value):
+        body = BytesIO()
+        for i in (2, 4, 1, 1):  # kind=ROWS, flags=NO_METADATA, 1 column, 1 row
+            write_int(body, i)
+        write_value(body, value)
+        metadata = [('ks', 'table', 'column', cqltype)]
+        return ProtocolHandler.decode_message(4, {}, 0, 0, ResultMessage.opcode, body.getvalue(), None, metadata).parsed_rows[0][0]
+
+    def test_decode_uuid(self):
+        for cqltype, expected in ((UUIDType, uuid.uuid4()), (TimeUUIDType, uuid.uuid1())):
+            with self.subTest(cqltype=cqltype):
+                value = self.decode(cqltype, expected.bytes)
+                self.assertIs(type(value), uuid.UUID)
+                self.assertEqual((value, str(value), hash(value), value.is_safe, value.version),
+                                 (expected, str(expected), hash(expected), uuid.SafeUUID.unknown, expected.version))
+                self.assertEqual(pickle.loads(pickle.dumps(value)), expected)
+
+                with self.assertRaises(DriverException):
+                    self.decode(cqltype, b'too short')
+
+    @unittest.skipUnless(HAVE_CYTHON, 'Cython is not available')
+    def test_deserializer_of_timeuuid(self):
+        from cassandra.deserializers import DesUUIDType, find_deserializer
+        self.assertIs(type(find_deserializer(TimeUUIDType)), DesUUIDType)
+
+    @patch.dict('cassandra.cqltypes._casstypes')  # avoid clobbering _casstypes['TimeUUIDType']
+    def test_other_types_with_the_name_of_timeuuid(self):
+        user_type = UserType.make_udt_class('ks', 'TimeUUIDType', ('name',), (UTF8Type,))
+        # 12-byte string + 4-byte length prefix = 16 bytes, matching a UUID's length
+        value = self.decode(user_type, user_type.to_binary(('abcdefghijkl',), 4))
+        self.assertEqual(value.name, 'abcdefghijkl')
+
+        custom_type = type('TimeUUIDType', (TimeUUIDType,), {'deserialize': staticmethod(lambda byts, protocol_version: 'custom')})
+        self.assertEqual(self.decode(custom_type, uuid.uuid1().bytes), 'custom')

@@ -760,7 +760,11 @@ class ResultMessage(_MessageType):
             return tuple(decode_val(val, col_md, col_desc) for val, col_md, col_desc in zip(row, column_metadata, col_descs))
 
         try:
-            self.parsed_rows = [decode_row(row) for row in rows]
+            if column_encryption_policy:
+                self.parsed_rows = [decode_row(row) for row in rows]
+            else:
+                decoders = [col_type.from_binary for col_type in self.column_types]
+                self.parsed_rows = [tuple([decode(val, protocol_version) for decode, val in zip(decoders, row)]) for row in rows]
         except Exception:
             for row in rows:
                 for val, col_md, col_desc in zip(row, column_metadata, col_descs):
@@ -884,7 +888,13 @@ class ResultMessage(_MessageType):
 
     @staticmethod
     def recv_row(f, colcount):
-        return [read_value(f) for _ in range(colcount)]
+        # inlined read_value() loop to avoid per-column call overhead
+        read = f.read
+        row = []
+        for _ in range(colcount):
+            size = int32_unpack(read(4))
+            row.append(read(size) if size >= 0 else None)
+        return row
 
 
 class PrepareMessage(_MessageType):
