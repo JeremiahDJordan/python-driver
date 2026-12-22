@@ -90,7 +90,7 @@ cdef class DesAsciiType(Deserializer):
     cdef deserialize(self, Buffer *buf, int protocol_version):
         if buf.size == 0:
             return ""
-        return to_bytes(buf).decode('ascii')
+        return buf.ptr[:buf.size].decode('ascii')
 
 
 cdef class DesFloatType(Deserializer):
@@ -175,8 +175,7 @@ cdef class DesUTF8Type(Deserializer):
     cdef deserialize(self, Buffer *buf, int protocol_version):
         if buf.size == 0:
             return ""
-        cdef val = to_bytes(buf)
-        return val.decode('utf8')
+        return buf.ptr[:buf.size].decode('utf8')
 
 
 cdef class DesVarcharType(DesUTF8Type):

@@ -69,14 +69,17 @@ cdef class TupleRowParser(RowParser):
         cdef tuple res = tuple_new(desc.rowsize)
 
         ce_policy = desc.column_encryption_policy
+        cdef bint has_ce = bool(ce_policy)
+        cdef bint uses_ce = False
         for i in range(rowsize):
             # Read the next few bytes
             get_buf(reader, &buf)
 
             # Deserialize bytes to python object
             deserializer = desc.deserializers[i]
-            coldesc = desc.coldescs[i]
-            uses_ce = ce_policy and ce_policy.contains_column(coldesc)
+            if has_ce:
+                coldesc = desc.coldescs[i]
+                uses_ce = ce_policy.contains_column(coldesc)
             try:
                 if uses_ce:
                     col_type = ce_policy.column_type(coldesc)
