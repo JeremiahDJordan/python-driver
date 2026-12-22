@@ -55,6 +55,6 @@ cdef inline int slice_buffer(Buffer *buf, Buffer *out,
     out.size = size
     return 0
 
-cdef inline void from_ptr_and_size(char *ptr, Py_ssize_t size, Buffer *out):
+cdef inline void from_ptr_and_size(char *ptr, Py_ssize_t size, Buffer *out) noexcept:
     out.ptr = ptr
     out.size = size
