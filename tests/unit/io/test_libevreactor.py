@@ -18,11 +18,13 @@ import unittest
 from unittest.mock import patch, Mock
 import weakref
 import socket
+import time
 
 from cassandra import DependencyException
+from cassandra.connection import Timer
 try:
     from cassandra.io.libevreactor import _cleanup as libev__cleanup
-    from cassandra.io.libevreactor import LibevConnection
+    from cassandra.io.libevreactor import LibevConnection, LibevLoop
 except DependencyException:
     LibevConnection = None  # noqa
 
@@ -86,6 +88,51 @@ class LibevConnectionTest(ReactorTestMixin, unittest.TestCase):
                 self.assertTrue(conn._read_watcher.stop.mock_calls)
 
         _global_loop._shutdown = False
+
+
+class LibevLoopTest(unittest.TestCase):
+
+    def setUp(self):
+        if LibevConnection is None:
+            raise unittest.SkipTest('libev does not appear to be installed correctly')
+
+    def test_timer_wakes_up_loop_only_if_it_is_the_next(self):
+        loop = LibevLoop()
+        loop._notifier = Mock()
+
+        timers = []
+
+        def wakes_up(timeout):
+            loop._notifier.reset_mock()
+            timers.append(Timer(timeout, Mock()))
+            loop.add_timer(timers[-1])
+            return loop._notifier.send.called
+
+        self.assertTrue(wakes_up(10))
+        loop._loop_will_run(None)
+        self.assertFalse(wakes_up(20))
+        self.assertTrue(wakes_up(5))
+        loop._loop_will_run(None)
+
+        # _loop_timer remains armed for the earlier canceled deadline
+        for timer in timers:
+            timer.cancel()
+        loop._loop_will_run(None)
+        self.assertFalse(wakes_up(15))
+        self.assertTrue(wakes_up(1))
+
+        for timer in timers:
+            timer.cancel()
+        loop._on_loop_timer()
+        self.assertTrue(wakes_up(15))
+
+        # system clock jumps while the loop is waiting
+        loop._loop_will_run(None)
+        system_time = time.time
+        for step in (3600, -3600):
+            with self.subTest(step=step), patch('time.time', lambda: system_time() + step):
+                self.assertTrue(wakes_up(1))
+                self.assertFalse(wakes_up(20))
 
 
 class LibevTimerPatcher(unittest.TestCase):

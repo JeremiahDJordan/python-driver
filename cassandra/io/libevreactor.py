@@ -81,6 +81,8 @@ class LibevLoop(object):
 
         self._timers = TimerManager()
         self._loop_timer = libev.Timer(self._loop, self._on_loop_timer)
+        # monotonic deadline when _loop_timer is due to fire, or None if not armed
+        self._wake_up_time = None
 
     def maybe_start(self):
         should_start = False
@@ -139,17 +141,26 @@ class LibevLoop(object):
 
     def add_timer(self, timer):
         self._timers.add_timer(timer)
-        self._notifier.send()  # wake up in case this timer is earlier
+        wake_up_time = self._wake_up_time
+        if wake_up_time is None or time.monotonic() + (timer.end - time.time()) < wake_up_time:
+            self._notifier.send()
 
     def _update_timer(self):
+        # clear before service_timeouts() so a concurrent add_timer() it misses will wake the loop
+        wake_up_time = self._wake_up_time
+        self._wake_up_time = None
         if not self._shutdown:
             next_end = self._timers.service_timeouts()
             if next_end:
-                self._loop_timer.start(next_end - time.time())  # timer handles negative values
+                delay = next_end - time.time()
+                self._loop_timer.start(delay)  # timer handles negative values
+                wake_up_time = time.monotonic() + delay
+            self._wake_up_time = wake_up_time
         else:
             self._loop_timer.stop()
 
     def _on_loop_timer(self):
+        self._wake_up_time = None
         self._timers.service_timeouts()
 
     def notify(self):
