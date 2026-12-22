@@ -188,6 +188,14 @@ class LibevLoop(object):
 
         self._notifier.send()
 
+    def _write(self, conn):
+        try:
+            conn.handle_write(conn._write_watcher, libev.EV_WRITE)
+        except Exception as exc:
+            # a partial write may have corrupted framing; defunct the connection
+            log.exception("Unexpected error writing to %s", conn)
+            conn.defunct(exc)
+
     def _loop_will_run(self, prepare):
         changed = False
         for conn in self._live_conns:
@@ -195,11 +203,13 @@ class LibevLoop(object):
                 if conn._write_watcher:
                     conn._write_watcher.stop()
                 conn._write_watcher_is_active = False
-                changed = True
-            elif conn.deque and not conn._write_watcher_is_active:
-                conn._write_watcher.start()
-                conn._write_watcher_is_active = True
-                changed = True
+            elif conn.deque and not conn._write_watcher_is_active and not conn.is_closed:
+                # try sending immediately; only arm the write watcher if data remains
+                if type(conn).handle_write is LibevConnection.handle_write:
+                    self._write(conn)
+                if conn.deque and not conn.is_closed:
+                    conn._write_watcher.start()
+                    conn._write_watcher_is_active = True
 
         if self._new_conns:
             with self._conn_set_lock:
