@@ -606,6 +606,26 @@ class ResponseFutureTests(unittest.TestCase):
         rf._execute_after_prepare('host', None, None, response)
         rf._query.assert_called_once_with('host')
 
+    def test_timeout_after_failed_speculative_execution(self):
+        session = self.make_session()
+        session._pools.get.return_value.borrow_connection.return_value = (Mock(spec=Connection, _requests={}), 1)
+        callbacks = []
+        session.cluster.connection_class.create_timer = lambda timeout, callback: callbacks.append(callback)
+        plan = Mock()
+        plan.next_execution.side_effect = [0.1, ValueError('failed')]
+
+        query = SimpleStatement("SELECT * FROM foo")
+        message = QueryMessage(query=query, consistency_level=ConsistencyLevel.ONE)
+        rf = ResponseFuture(session, message, query, 1, speculative_execution_plan=plan)
+        rf.send_request()
+
+        speculative_execution, = callbacks
+        with self.assertLogs('cassandra.cluster', 'ERROR'):
+            speculative_execution()
+        on_timeout = callbacks[1]
+        on_timeout()
+        self.assertRaises(OperationTimedOut, rf.result)
+
     def test_timeout_does_not_release_stream_id(self):
         """
         Make sure that stream ID is not reused immediately after client-side

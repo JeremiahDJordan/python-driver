@@ -4323,8 +4323,11 @@ class ResponseFuture(object):
                 if self._time_remaining is None or self._time_remaining > spec_delay:
                     self._timer = self.session.cluster.connection_class.create_timer(spec_delay, self._on_speculative_execute)
                     return
-            if self._time_remaining is not None:
-                self._timer = self.session.cluster.connection_class.create_timer(self._time_remaining, self._on_timeout)
+            self._start_timeout_timer()
+
+    def _start_timeout_timer(self):
+        if self._time_remaining is not None:
+            self._timer = self.session.cluster.connection_class.create_timer(self._time_remaining, self._on_timeout)
 
     def _cancel_timer(self):
         if self._timer:
@@ -4404,8 +4407,13 @@ class ResponseFuture(object):
                 if self._time_remaining <= 0:
                     self._on_timeout()
                     return
-            self.send_request(error_no_hosts=False)
-            self._start_timer()
+            try:
+                self.send_request(error_no_hosts=False)
+                self._start_timer()
+            except Exception:
+                log.exception("Exception while starting a speculative execution: ")
+                if not self._event.is_set():
+                    self._start_timeout_timer()
 
     def _make_query_plan(self):
         # set the query_plan according to the load balancing policy,
