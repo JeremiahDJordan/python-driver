@@ -38,17 +38,27 @@ class CrcException(Exception):
     pass
 
 
+def _make_crc24_table():
+    table = []
+    for byte in range(256):
+        crc = byte << 16
+        for _ in range(8):
+            crc <<= 1
+            if crc & 0x1000000 != 0:
+                crc ^= CRC24_POLY
+        table.append(crc)
+    return tuple(table)
+
+
+CRC24_TABLE = _make_crc24_table()
+
+
 def compute_crc24(data, length):
     crc = CRC24_INIT
 
     for _ in range(length):
-        crc ^= (data & 0xff) << 16
+        crc = (crc << 8 & 0xffffff) ^ CRC24_TABLE[(crc >> 16) ^ (data & 0xff)]
         data >>= 8
-
-        for i in range(8):
-            crc <<= 1
-            if crc & 0x1000000 != 0:
-                crc ^= CRC24_POLY
 
     return crc
 
