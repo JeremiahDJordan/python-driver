@@ -16,6 +16,8 @@
 from cassandra.connection import Connection, ConnectionShutdown
 
 import asyncio
+from collections import deque
+from contextvars import copy_context
 import logging
 import os
 import socket
@@ -41,6 +43,42 @@ except AttributeError:
     )
 
 
+class _LoopCalls(object):
+    """
+    Queues callbacks to run in order on the event loop thread, coalescing wake-ups
+    into a single call_soon_threadsafe() call while a drain is already pending.
+    """
+
+    def __init__(self, loop):
+        self._loop = loop
+        self._calls = deque()
+        self._scheduled = False
+
+    def add(self, fn, *args):
+        self._calls.append((fn, args))
+        # _run clears _scheduled before draining _calls, so no queued call is missed
+        if not self._scheduled or self._loop.is_closed():
+            self._scheduled = True
+            try:
+                self._loop.call_soon_threadsafe(self._run)
+            except RuntimeError:  # the loop is closed
+                self._scheduled = False
+                self._calls.clear()
+                raise
+
+    def _run(self):
+        self._scheduled = False
+        for _ in range(len(self._calls)):
+            fn, args = self._calls.popleft()
+            try:
+                fn(*args)
+            except (SystemExit, KeyboardInterrupt):
+                raise
+            except BaseException as exc:
+                # match asyncio's callback handling (including CancelledError)
+                self._loop.call_exception_handler({'message': 'Exception in callback %r' % (fn,), 'exception': exc})
+
+
 class AsyncioTimer(object):
     """
     An ``asyncioreactor``-specific Timer. Similar to :class:`.connection.Timer,
@@ -54,15 +92,30 @@ class AsyncioTimer(object):
         raise NotImplementedError('{} is not compatible with TimerManager and '
                                   'does not implement .end()')
 
-    def __init__(self, timeout, callback, loop):
-        delayed = self._call_delayed_coro(timeout=timeout,
-                                          callback=callback)
-        self._handle = asyncio.run_coroutine_threadsafe(delayed, loop=loop)
+    _handle = None
 
-    @staticmethod
-    async def _call_delayed_coro(timeout, callback):
-        await asyncio.sleep(timeout)
-        return callback()
+    def __init__(self, timeout, callback, loop, loop_calls=None):
+        self._loop = loop
+        self._loop_calls = loop_calls or _LoopCalls(loop)
+        # cleared on fire/cancel to break the timer -> callback -> ResponseFuture -> timer cycle
+        self._callback = callback
+        self._end = loop.time() + timeout
+        self._loop_calls.add(self._start, copy_context())
+
+    def _start(self, context):
+        if self._callback is not None:
+            self._handle = self._loop.call_at(self._end, self._run_callback, context=context)
+
+    def _run_callback(self):
+        callback = self._callback
+        self._callback = self._handle = None
+        if callback is not None:
+            callback()
+
+    def _cancel_handle(self):
+        if self._handle:
+            self._handle.cancel()
+            self._handle = None
 
     def __lt__(self, other):
         try:
@@ -71,7 +124,20 @@ class AsyncioTimer(object):
             raise NotImplemented
 
     def cancel(self):
-        self._handle.cancel()
+        if self._callback is None:
+            return
+        self._callback = None
+        try:
+            # cancel directly when called from the event loop thread
+            if asyncio.get_running_loop() is self._loop:
+                self._cancel_handle()
+                return
+        except RuntimeError:  # no running event loop in this thread
+            pass
+        try:
+            self._loop_calls.add(self._cancel_handle)
+        except RuntimeError:  # loop is closed; timer can no longer fire
+            pass
 
     def finish(self):
         # connection.Timer method not implemented here because we can't inspect
@@ -90,13 +156,13 @@ class AsyncioConnection(Connection):
     """
 
     _loop = None
+    _loop_calls = None
     _pid = os.getpid()
 
     _lock = Lock()
     _loop_thread = None
 
     _write_queue = None
-    _write_queue_lock = None
 
     def __init__(self, *args, **kwargs):
         Connection.__init__(self, *args, **kwargs)
@@ -105,7 +171,6 @@ class AsyncioConnection(Connection):
         self._socket.setblocking(0)
 
         self._write_queue = asyncio.Queue()
-        self._write_queue_lock = asyncio.Lock()
 
         # see initialize_reactor -- loop is running in a separate thread, so we
         # have to use a threadsafe call
@@ -124,6 +189,7 @@ class AsyncioConnection(Connection):
                 cls._loop = None
             if cls._loop is None:
                 cls._loop = asyncio.new_event_loop()
+                cls._loop_calls = _LoopCalls(cls._loop)
                 asyncio.set_event_loop(cls._loop)
 
             if not cls._loop_thread:
@@ -135,7 +201,7 @@ class AsyncioConnection(Connection):
 
     @classmethod
     def create_timer(cls, timeout, callback):
-        return AsyncioTimer(timeout, callback, loop=cls._loop)
+        return AsyncioTimer(timeout, callback, loop=cls._loop, loop_calls=cls._loop_calls)
 
     def close(self):
         with self.lock:
@@ -178,20 +244,13 @@ class AsyncioConnection(Connection):
             chunks = [data]
 
         if self._loop_thread.ident != get_ident():
-            asyncio.run_coroutine_threadsafe(
-                self._push_msg(chunks),
-                loop=self._loop
-            )
+            self._loop_calls.add(self._queue_chunks, chunks)
         else:
-            # avoid races/hangs by just scheduling this, not using threadsafe
-            self._loop.create_task(self._push_msg(chunks))
+            self._queue_chunks(chunks)
 
-    async def _push_msg(self, chunks):
-        # This lock ensures all chunks of a message are sequential in the Queue
-        async with self._write_queue_lock:
-            for chunk in chunks:
-                self._write_queue.put_nowait(chunk)
-
+    def _queue_chunks(self, chunks):
+        for chunk in chunks:
+            self._write_queue.put_nowait(chunk)
 
     async def handle_write(self):
         while True:
