@@ -36,6 +36,7 @@ import math
 import os
 from socket import error as socket_error
 import ssl
+from threading import Event
 
 import unittest
 
@@ -177,6 +178,15 @@ class TimerTestMixin(object):
         self.assertFalse(timer_manager._queue)
         self.assertFalse(timer_manager._new_timers)
         self.assertFalse(callback.was_invoked())
+
+    def test_timer_after_exception_in_callback(self):
+        # Succeed on a second call so a failing test does not stall the event loop for later tests
+        failing_callback = Mock(side_effect=[ValueError('failed'), None])
+        later = Event()
+        self.create_timer(0, failing_callback)
+        self.create_timer(.1, later.set)
+        self.assertTrue(later.wait(5))
+        failing_callback.assert_called_once_with()
 
 
 class ReactorTestMixin(object):

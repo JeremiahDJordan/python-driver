@@ -1828,6 +1828,7 @@ class TimerManager(object):
                         return timer.end
                 except Exception:
                     log.exception("Exception while servicing timeout callback: ")
+                    heappop(queue)
 
     @property
     def next_timeout(self):
