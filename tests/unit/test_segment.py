@@ -14,6 +14,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import struct
 import unittest
 
 from io import BytesIO
@@ -49,6 +50,17 @@ class SegmentCodecTest(unittest.TestCase):
             # return the payload length, the self-contained flag and
             # the padding as bits
             return bits[7:24] + bits[6:7] + bits[:6]
+
+    def test_encoded_header_bytes(self):
+        buffer = BytesIO()
+        segment_codec_no_compression.encode_header(buffer, 50, -1, True)
+        self.assertEqual(buffer.getvalue().hex(), '320002a5ffee')
+
+    @unittest.skipUnless(segment_codec_lz4, ' lz4 not installed')
+    def test_encoded_compressed_header_bytes(self):
+        buffer = BytesIO()
+        segment_codec_lz4.encode_header(buffer, 50, 100000, False)
+        self.assertEqual(buffer.getvalue().hex(), '3200400d03afef59')
 
     def test_encode_uncompressed_header(self):
         buffer = BytesIO()
@@ -148,6 +160,19 @@ class SegmentCodecTest(unittest.TestCase):
 
         with self.assertRaises(CrcException):
             segment_codec_no_compression.decode_header(buffer)
+
+    def test_decode_fails_if_truncated(self):
+        buffer = BytesIO()
+        segment_codec_no_compression.encode(buffer, self.small_msg)
+        data = buffer.getvalue()
+
+        with self.assertRaises(struct.error):
+            segment_codec_no_compression.decode_header(BytesIO(data[:5]))
+
+        buffer = BytesIO(data[:-1])
+        header = segment_codec_no_compression.decode_header(buffer)
+        with self.assertRaises(struct.error):
+            segment_codec_no_compression.decode(buffer, header)
 
     def test_decode_uncompressed_self_contained_segment(self):
         buffer = BytesIO()
