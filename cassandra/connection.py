@@ -660,7 +660,7 @@ class Connection(object):
     CALLBACK_ERR_THREAD_THRESHOLD = 100
 
     in_buffer_size = 4096
-    out_buffer_size = 4096
+    out_buffer_size = 65536
 
     cql_version = None
     no_compact = False
