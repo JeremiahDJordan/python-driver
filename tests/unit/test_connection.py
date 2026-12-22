@@ -17,6 +17,7 @@ import unittest
 from io import BytesIO
 import time
 from threading import Lock
+import weakref
 from unittest.mock import Mock, ANY, call, patch
 
 from cassandra import OperationTimedOut
@@ -677,6 +678,18 @@ class TimerTest(unittest.TestCase):
         tm.add_timer(t2)
         # Prior to #466: "TypeError: unorderable types: Timer() < Timer()"
         tm.service_timeouts()
+
+    def test_canceled_timer_releases_callback(self):
+        callback = Mock()
+        callback_ref = weakref.ref(callback)
+        timer = Timer(10, callback)
+        tm = TimerManager()
+        tm.add_timer(timer)
+
+        timer.cancel()
+        del callback
+        self.assertIsNone(callback_ref())
+        self.assertIsNone(tm.service_timeouts())
 
 
 class DefaultEndPointTest(unittest.TestCase):

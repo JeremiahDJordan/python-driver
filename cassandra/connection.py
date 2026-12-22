@@ -1815,13 +1815,17 @@ class Timer(object):
 
     def cancel(self):
         self.canceled = True
+        # break the timer -> callback -> ResponseFuture -> timer reference cycle
+        self.callback = None
 
     def finish(self, time_now):
+        # snapshot callback before checking canceled, since cancel() clears it on another thread
+        callback = self.callback
         if self.canceled:
             return True
 
         if time_now >= self.end:
-            self.callback()
+            callback()
             return True
 
         return False
