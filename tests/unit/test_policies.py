@@ -756,6 +756,25 @@ class TokenAwarePolicyTest(unittest.TestCase):
         """
         self._assert_shuffle(keyspace='keyspace', routing_key=None)
 
+    @patch('cassandra.policies.shuffle', list.reverse)
+    def test_shuffle_does_not_change_other_query_plans(self):
+        hosts = [Host(DefaultEndPoint(str(i)), SimpleConvictionPolicy) for i in range(3)]
+        for host in hosts:
+            host.set_up()
+
+        cluster = Mock(spec=Cluster)
+        cluster.metadata = Mock(spec=Metadata)
+        cluster.metadata.get_replicas.return_value = list(hosts)
+        policy = TokenAwarePolicy(RoundRobinPolicy(), shuffle_replicas=True)
+        policy.populate(cluster, hosts)
+
+        query = Statement(routing_key='routing_key', keyspace='keyspace')
+        query_plan = policy.make_query_plan(None, query)
+        qplan = [next(query_plan)]
+        next(policy.make_query_plan(None, query))
+        qplan.extend(query_plan)
+        self.assertCountEqual(qplan, hosts)
+
     @patch('cassandra.policies.shuffle')
     def _assert_shuffle(self, patched_shuffle, keyspace, routing_key):
         hosts = [Host(DefaultEndPoint(str(i)), SimpleConvictionPolicy) for i in range(4)]
