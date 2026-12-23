@@ -4282,6 +4282,7 @@ class ResponseFuture(object):
     _continuous_paging_session = None
     _host = None
     _page = 0
+    _sent_page = -1
 
     _warned_timeout = False
 
@@ -4401,7 +4402,7 @@ class ResponseFuture(object):
             # This also prevents a race condition accessing the iterator.
             # We reschedule this call until the main thread has succeeded
             # making a query
-            if not self.attempted_hosts:
+            if self._sent_page != self._page:
                 self._timer = self.session.cluster.connection_class.create_timer(0.01, self._on_speculative_execute)
                 return
 
@@ -4463,11 +4464,13 @@ class ResponseFuture(object):
             if cb is None:
                 cb = partial(self._set_result, host, connection, pool, page=self._page)
 
+            page = self._page
             self.request_encoded_size = connection.send_msg(message, request_id, cb=cb,
                                                             encoder=self._protocol_handler.encode_message,
                                                             decoder=self._protocol_handler.decode_message,
                                                             result_metadata=result_meta)
             self.attempted_hosts.append(host)
+            self._sent_page = page
             return request_id
         except NoConnectionsAvailable as exc:
             log.debug("All connections for host %s are at capacity, moving to the next host", host)
@@ -4552,6 +4555,10 @@ class ResponseFuture(object):
         self._event.clear()
         self._final_result = _NOT_SET
         self._final_exception = None
+        self._errors = {}
+        self._current_host = self._connection = self._req_id = None
+        self._timer = None
+        self._start_time = time.time()
         try:
             self._start_timer()
             self.send_request()
