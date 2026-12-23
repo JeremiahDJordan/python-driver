@@ -4429,9 +4429,7 @@ class ResponseFuture(object):
         # query_plan is an iterator, so this will resume where we last left
         # off if send_request() is called multiple times
         for host in self.query_plan:
-            req_id = self._query(host)
-            if req_id is not None:
-                self._req_id = req_id
+            if self._query(host) is not None:
                 return True
             if self.timeout is not None and time.time() - self._start_time > self.timeout:
                 self._on_timeout()
@@ -4459,7 +4457,7 @@ class ResponseFuture(object):
         try:
             # TODO get connectTimeout from cluster settings
             connection, request_id = pool.borrow_connection(timeout=2.0)
-            self._connection = connection
+            self._connection, self._req_id = connection, request_id
             result_meta = self.prepared_statement.result_metadata if self.prepared_statement else []
 
             if cb is None:

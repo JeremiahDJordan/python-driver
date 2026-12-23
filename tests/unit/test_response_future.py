@@ -279,6 +279,26 @@ class ResponseFutureTests(unittest.TestCase):
         pool.borrow_connection.assert_called_with(timeout=ANY)
         connection.send_msg.assert_called_with(rf.message, 2, cb=ANY, encoder=ProtocolHandler.encode_message, decoder=ProtocolHandler.decode_message, result_metadata=[])
 
+    def test_timeout_after_retry_on_same_host(self):
+        session = self.make_session()
+        session.submit = lambda fn, *args: fn(*args)
+        connection = Mock(spec=Connection, _requests={}, lock=RLock(), orphaned_request_ids=set(), orphaned_threshold=256)
+        connection.send_msg.side_effect = lambda message, request_id, cb, **kwargs: connection._requests.update({request_id: cb})
+        session._pools.get.return_value.borrow_connection.side_effect = [(connection, 1), (connection, 2)]
+
+        rf = self.make_response_future(session)
+        rf._retry_policy = Mock()
+        rf._retry_policy.on_request_error.return_value = (RetryPolicy.RETRY, None)
+        rf.send_request()
+        connection._requests.pop(1)(OverloadedErrorMessage(0, 'overloaded', None))
+
+        # another request reuses the stream id from the first attempt
+        connection._requests[1] = other_request = Mock()
+        rf._on_timeout()
+        self.assertEqual(connection._requests, {1: other_request})
+        self.assertEqual(connection.orphaned_request_ids, {2})
+        self.assertRaises(OperationTimedOut, rf.result)
+
     def test_retry_with_different_host(self):
         session = self.make_session()
         pool = session._pools.get.return_value
