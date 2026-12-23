@@ -638,7 +638,8 @@ class NetworkTopologyStrategy(ReplicationStrategy):
                         continue
 
                     if host.rack in racks_placed and len(racks_placed) < len(racks_this_dc):
-                        skipped_hosts.append(host)
+                        if len(skipped_hosts) < replicas_remaining and host not in skipped_hosts:
+                            skipped_hosts.append(host)
                         continue
 
                     replicas.append(host)
