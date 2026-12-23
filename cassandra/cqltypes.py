@@ -227,11 +227,9 @@ def parse_casstype_args(typestring):
             else:
                 names.append(None)
 
-            try:
-                ctype = int(tok)
-            except ValueError:
-                ctype = lookup_casstype_simple(tok)
-            types.append(ctype)
+            # only VectorType's second parameter is an integer size; hex-encoded UDT and keyspace names can be all digits
+            is_vector_size = len(args) > 1 and len(types) == 1 and issubclass(args[-2][0][-1], VectorType)
+            types.append(int(tok) if is_vector_size else lookup_casstype_simple(tok))
 
     # return the first (outer) type, which will have all parameters applied
     return args[0][0][0]

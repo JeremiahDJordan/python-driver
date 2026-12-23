@@ -198,6 +198,22 @@ class TypeTests(unittest.TestCase):
         self.assertEqual(3, ctype.vector_size)
         self.assertEqual(FloatType, ctype.subtype)
 
+    def test_lookup_user_type_with_only_digits_in_names(self):
+        prefix = 'org.apache.cassandra.db.marshal.'
+        for keyspace in ('ks', '123'):
+            # hex-encoded 'address' ('61646472657373') and 'a' ('61') are all digits
+            user_type = '%sUserType(%s,%s,%s:%sInt32Type)' % (prefix, keyspace, b'address'.hex(), b'a'.hex(), prefix)
+            with self.subTest(keyspace=keyspace):
+                ctype = lookup_casstype(user_type)
+                self.assertEqual((ctype.keyspace, ctype.typename, ctype.fieldnames), (keyspace, 'address', ('a',)))
+
+            for type_string, value in ((prefix + 'VectorType(%s, 2)', [(1,), (2,)]),
+                                       (prefix + 'ListType(%s)', [(1,)]),
+                                       (prefix + 'TupleType(%s)', ((1,),))):
+                with self.subTest(keyspace=keyspace, type_string=type_string):
+                    ctype = lookup_casstype(type_string % user_type)
+                    self.assertEqual(ctype.deserialize(ctype.serialize(value, 4), 4), value)
+
     def test_parse_casstype_vector_of_vectors(self):
         inner_type = "org.apache.cassandra.db.marshal.VectorType(org.apache.cassandra.db.marshal.FloatType, 4)"
         ctype = parse_casstype_args("org.apache.cassandra.db.marshal.VectorType(%s, 3)" % (inner_type))
