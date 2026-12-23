@@ -18,11 +18,11 @@ import unittest
 
 from collections import deque
 from threading import RLock
-from unittest.mock import Mock, MagicMock, ANY
+from unittest.mock import Mock, MagicMock, ANY, patch
 
 from cassandra import ConsistencyLevel, Unavailable, SchemaTargetType, SchemaChangeType, OperationTimedOut
 from cassandra.cluster import Session, ResponseFuture, NoHostAvailable, ProtocolVersion
-from cassandra.connection import Connection, ConnectionException
+from cassandra.connection import Connection, ConnectionException, ConnectionShutdown
 from cassandra.protocol import (ReadTimeoutErrorMessage, WriteTimeoutErrorMessage,
                                 UnavailableErrorMessage, ResultMessage, QueryMessage,
                                 OverloadedErrorMessage, IsBootstrappingErrorMessage,
@@ -161,6 +161,72 @@ class ResponseFutureTests(unittest.TestCase):
         # Simulate ResponseFuture timing out
         rf._on_timeout()
         self.assertRaisesRegex(OperationTimedOut, "Connection defunct by heartbeat", rf.result)
+
+    def make_paging_session(self, timers):
+        session = self.make_session()
+        session.cluster._default_load_balancing_policy.make_query_plan.return_value = [Mock(endpoint='ip1'), Mock(endpoint='ip2'), Mock(endpoint='ip3')]
+        connection = Mock(spec=Connection, _requests={}, lock=RLock(), orphaned_request_ids=set(), orphaned_threshold=256)
+        connection.send_msg.side_effect = lambda message, request_id, cb, **kwargs: connection._requests.update({request_id: cb})
+        request_ids = iter(range(100))
+        session._pools.get.return_value.borrow_connection.side_effect = lambda timeout: (connection, next(request_ids))
+
+        def create_timer(timeout, callback):
+            timers.append((timeout, callback))
+            return Mock()
+
+        session.cluster.connection_class.create_timer = create_timer
+        first_page = self.make_mock_response(['col'], ['row'])
+        first_page.paging_state = b'next'
+        return session, connection, first_page
+
+    def test_timeout_of_next_page(self):
+        timers = []
+        session, connection, first_page = self.make_paging_session(timers)
+
+        with patch('time.time', return_value=100):
+            rf = self.make_response_future(session)
+            rf.send_request()
+            connection._requests.pop(0)(first_page)
+
+        with patch('time.time', return_value=200):
+            rf.start_fetching_next_page()
+            self.assertEqual(list(connection._requests), [1])
+            self.assertEqual(len(timers), 2)
+            timeout, on_timeout = timers[1]
+            self.assertEqual(timeout, rf.timeout)
+            on_timeout()
+        self.assertRaisesRegex(OperationTimedOut, "Client request timeout", rf.result)
+        self.assertEqual((connection._requests, connection.orphaned_request_ids), ({}, {1}))
+
+    def test_speculative_execution_waits_for_first_request_of_page(self):
+        timers = []
+        session, connection, first_page = self.make_paging_session(timers)
+        message = QueryMessage(query="SELECT * FROM foo", consistency_level=ConsistencyLevel.ONE)
+        rf = ResponseFuture(session, message, SimpleStatement("SELECT * FROM foo"), 1,
+                            speculative_execution_plan=Mock(next_execution=Mock(return_value=0.1)))
+        rf.send_request()
+        connection._requests.pop(0)(first_page)
+
+        closed_connection = Mock(spec=Connection)
+        closed_connection.send_msg.side_effect = ConnectionShutdown('closed')
+
+        def borrow_connection(timeout):
+            if not closed_connection.send_msg.called:
+                return closed_connection, 1
+            if connection._requests:
+                return connection, 2
+            speculative_execution = timers[-1][1]
+            speculative_execution()
+            return connection, 1
+
+        session._pools.get.return_value.borrow_connection.side_effect = borrow_connection
+        rf.start_fetching_next_page()
+        self.assertEqual(list(connection._requests), [1])
+        self.assertEqual(len(timers), 3)
+
+        speculative_execution = timers[-1][1]
+        speculative_execution()
+        self.assertEqual(list(connection._requests), [1, 2])
 
     def test_read_timeout_error_message(self):
         session = self.make_session()
