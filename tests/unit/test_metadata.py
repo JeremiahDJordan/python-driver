@@ -314,6 +314,19 @@ class StrategiesTest(unittest.TestCase):
         token_replicas = replica_map[MD5Token(0)]
         self.assertItemsEqual(token_replicas, (dc1_1, dc1_2, dc1_3, dc2_1, dc2_3))
 
+    def test_nts_make_token_replica_map_multi_rack_with_vnodes(self):
+        hosts = {}
+        for name, rack in (('a', 'rack1'), ('b', 'rack1'), ('c', 'rack2'), ('d', 'rack2')):
+            hosts[name] = Host(name, SimpleConvictionPolicy)
+            hosts[name].set_location_info('dc1', rack)
+
+        # b has several tokens in a row
+        ring = [MD5Token(i) for i in range(8)]
+        token_to_host_owner = dict(zip(ring, (hosts[name] for name in 'abbbcdab')))
+        replica_map = NetworkTopologyStrategy({'dc1': 4}).make_token_replica_map(token_to_host_owner, ring)
+        for token in ring:
+            self.assertCountEqual(replica_map[token], hosts.values())
+
     def test_nts_make_token_replica_map_empty_dc(self):
         host = Host('1', SimpleConvictionPolicy)
         host.set_location_info('dc1', 'rack1')
