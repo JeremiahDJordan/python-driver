@@ -4281,6 +4281,7 @@ class ResponseFuture(object):
     _continuous_paging_options = None
     _continuous_paging_session = None
     _host = None
+    _page = 0
 
     _warned_timeout = False
 
@@ -4309,6 +4310,10 @@ class ResponseFuture(object):
         self.attempted_hosts = []
         self._start_timer()
         self._continuous_paging_state = continuous_paging_state
+
+    @property
+    def _is_continuous_paging(self):
+        return bool(getattr(self.message, 'continuous_paging_options', None))
 
     @property
     def _time_remaining(self):
@@ -4458,7 +4463,7 @@ class ResponseFuture(object):
             result_meta = self.prepared_statement.result_metadata if self.prepared_statement else []
 
             if cb is None:
-                cb = partial(self._set_result, host, connection, pool)
+                cb = partial(self._set_result, host, connection, pool, page=self._page)
 
             self.request_encoded_size = connection.send_msg(message, request_id, cb=cb,
                                                             encoder=self._protocol_handler.encode_message,
@@ -4544,25 +4549,38 @@ class ResponseFuture(object):
 
         self._make_query_plan()
         self.message.paging_state = self._paging_state
+        # advance _page before clearing _event so late responses for the previous page are ignored
+        self._page += 1
         self._event.clear()
         self._final_result = _NOT_SET
         self._final_exception = None
-        self._start_timer()
-        self.send_request()
+        try:
+            self._start_timer()
+            self.send_request()
+        except Exception as exc:
+            self._set_final_exception(exc)
+            raise
 
     def _reprepare(self, prepare_message, host, connection, pool):
+        if self._event.is_set():
+            return
+
         cb = partial(self.session.submit, self._execute_after_prepare, host, connection, pool)
         request_id = self._query(host, prepare_message, cb=cb)
         if request_id is None:
             # try to submit the original prepared statement on some other host
             self.send_request()
 
-    def _set_result(self, host, connection, pool, response):
+    def _set_result(self, host, connection, pool, response, page=None):
         try:
-            self.coordinator_host = host
             if pool:
                 pool.return_connection(connection)
 
+            # continuous paging responses must still register a session for their stream id
+            if not self._is_continuous_paging and (self._event.is_set() or page not in (None, self._page)):
+                return
+
+            self.coordinator_host = host
             trace_id = getattr(response, 'trace_id', None)
             if trace_id:
                 if not self._query_traces:
@@ -4597,7 +4615,7 @@ class ResponseFuture(object):
                     self._paging_state = response.paging_state
                     self._col_names = response.column_names
                     self._col_types = response.column_types
-                    if getattr(self.message, 'continuous_paging_options', None):
+                    if self._is_continuous_paging:
                         self._handle_continuous_paging_first_response(connection, response)
                     else:
                         self._set_final_result(self.row_factory(response.column_names, response.parsed_rows))
@@ -4732,7 +4750,7 @@ class ResponseFuture(object):
         if pool:
             pool.return_connection(connection)
 
-        if self._final_exception:
+        if self._event.is_set():
             return
 
         if isinstance(response, ResultMessage):
@@ -4779,11 +4797,14 @@ class ResponseFuture(object):
                 "statement on host %s: %s" % (host, response)))
 
     def _set_final_result(self, response):
-        self._cancel_timer()
-        if self._metrics is not None:
-            self._metrics.request_timer.addValue(time.time() - self._start_time)
-
         with self._callback_lock:
+            if self._event.is_set() and not self._is_continuous_paging:
+                return
+
+            self._cancel_timer()
+            if self._metrics is not None:
+                self._metrics.request_timer.addValue(time.time() - self._start_time)
+
             self._final_result = response
             # save off current callbacks inside lock for execution outside it
             # -- prevents case where _final_result is set, then a callback is
@@ -4793,19 +4814,27 @@ class ResponseFuture(object):
                 partial(fn, response, *args, **kwargs)
                 for (fn, args, kwargs) in self._callbacks
             )
+            self._event.set()
 
-        self._event.set()
+        self._run_callbacks(to_call)
 
-        # apply each callback
-        for callback_partial in to_call:
-            callback_partial()
+    @staticmethod
+    def _run_callbacks(callbacks):
+        for callback in callbacks:
+            try:
+                callback()
+            except Exception:
+                log.exception("Exception in a callback of a request, ignoring:")
 
     def _set_final_exception(self, response):
-        self._cancel_timer()
-        if self._metrics is not None:
-            self._metrics.request_timer.addValue(time.time() - self._start_time)
-
         with self._callback_lock:
+            if self._event.is_set() and not self._is_continuous_paging:
+                return
+
+            self._cancel_timer()
+            if self._metrics is not None:
+                self._metrics.request_timer.addValue(time.time() - self._start_time)
+
             self._final_exception = response
             # save off current errbacks inside lock for execution outside it --
             # prevents case where _final_exception is set, then an errback is
@@ -4815,11 +4844,9 @@ class ResponseFuture(object):
                 partial(fn, response, *args, **kwargs)
                 for (fn, args, kwargs) in self._errbacks
             )
-        self._event.set()
+            self._event.set()
 
-        # apply each callback
-        for callback_partial in to_call:
-            callback_partial()
+        self._run_callbacks(to_call)
 
     def _handle_retry_decision(self, retry_decision, response, host):
 
@@ -4844,9 +4871,8 @@ class ResponseFuture(object):
         self._errors[host] = exception_from_response(response)
 
     def _retry(self, reuse_connection, consistency_level, host):
-        if self._final_exception:
-            # the connection probably broke while we were waiting
-            # to retry the operation
+        if self._event.is_set():
+            # the request already completed while waiting to retry
             return
 
         if self._metrics is not None:
@@ -4858,9 +4884,8 @@ class ResponseFuture(object):
         self.session.submit(self._retry_task, reuse_connection, host)
 
     def _retry_task(self, reuse_connection, host):
-        if self._final_exception:
-            # the connection probably broke while we were waiting
-            # to retry the operation
+        if self._event.is_set():
+            # the request already completed while waiting to retry
             return
 
         if reuse_connection and self._query(host) is not None:

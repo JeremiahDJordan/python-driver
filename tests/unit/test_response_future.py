@@ -362,7 +362,7 @@ class ResponseFutureTests(unittest.TestCase):
         pool_shutdown = self.make_pool()
         pool_shutdown.is_shutdown = True
         pool_ok = self.make_pool()
-        pool_ok.is_shutdown = True
+        pool_ok.is_shutdown = False
         session._pools.get.side_effect = [pool_shutdown, pool_ok]
 
         rf = self.make_response_future(session)
@@ -444,6 +444,110 @@ class ResponseFutureTests(unittest.TestCase):
 
         # this should get called immediately now that the error is set
         rf.add_errback(self.assertIsInstance, Exception)
+
+    def test_late_responses_are_ignored(self):
+        session = self.make_session()
+        session.cluster._default_load_balancing_policy.make_query_plan.return_value = ['ip1', 'ip2', 'ip3']
+        pool = session._pools.get.return_value
+        connection = Mock(spec=Connection, _requests={})
+        pool.borrow_connection.return_value = (connection, 1)
+
+        def respond(request, row, paging_state=None):
+            response = self.make_mock_response(['col'], row)
+            response.paging_state = paging_state
+            connection.send_msg.call_args_list[request][1]['cb'](response)
+
+        rf = self.make_response_future(session)
+        callback, errback = Mock(), Mock()
+        rf.add_callbacks(callback, errback)
+
+        # send the request to three nodes via speculative execution
+        for _ in range(3):
+            rf.send_request()
+        respond(1, 'page 1', b'next')
+        respond(0, 'late', b'other')
+        self.assertEqual(rf.result().current_rows, [(['col'], 'page 1')])
+
+        rf.start_fetching_next_page()
+        self.assertEqual(rf.message.paging_state, b'next')
+        rf.send_request()
+        respond(2, 'late', b'other')
+        respond(3, 'page 2', b'next')
+        self.assertEqual(rf.result().current_rows, [(['col'], 'page 2')])
+        self.assertEqual(callback.call_count, 2)
+
+        rf.start_fetching_next_page()
+        rf._on_timeout()
+        respond(5, 'late')
+        # late completion after a schema refresh
+        rf._set_final_result(None)
+        self.assertRaises(OperationTimedOut, rf.result)
+        self.assertEqual((callback.call_count, errback.call_count), (2, 1))
+        self.assertEqual(pool.return_connection.call_count, 5)
+
+    def test_exception_while_requesting_next_page(self):
+        def failing_query_plan():
+            raise ValueError('failed')
+            yield
+
+        session = self.make_session()
+        session.cluster._default_load_balancing_policy.make_query_plan.side_effect = [['ip1'], failing_query_plan()]
+        rf = self.make_response_future(session)
+        errback = Mock()
+        rf.add_callbacks(lambda rows: rf.start_fetching_next_page(), errback)
+        rf.send_request()
+
+        response = self.make_mock_response(['col'], [])
+        response.paging_state = b'next'
+        rf._set_result(None, None, None, response)
+        errback.assert_called_once()
+        self.assertRaises(ValueError, rf.result)
+
+    def test_no_retry_of_completed_request(self):
+        session = self.make_session()
+        connection = Mock(spec=Connection)
+        session._pools.get.return_value.borrow_connection.return_value = (connection, 1)
+
+        rf = self.make_response_future(session)
+        rf._retry_policy = Mock()
+        rf._retry_policy.on_request_error.return_value = (RetryPolicy.RETRY, None)
+        rf.send_request()
+        rf.send_request()
+        first, second = [call[1]['cb'] for call in connection.send_msg.call_args_list]
+
+        first(OverloadedErrorMessage(0, 'overloaded', None))
+        second(self.make_mock_response(['col'], []))
+        retry, *args = session.submit.call_args[0]
+        retry(*args)
+        self.assertEqual(connection.send_msg.call_count, 2)
+
+    def test_late_continuous_paging_response(self):
+        session = self.make_session()
+        message = QueryMessage(query="SELECT * FROM foo", consistency_level=ConsistencyLevel.ONE, continuous_paging_options=Mock())
+        rf = ResponseFuture(session, message, SimpleStatement("SELECT * FROM foo"), 1)
+        rf.send_request()
+
+        # each responding node continues streaming pages on its stream id
+        for _ in range(2):
+            connection = Mock(spec=Connection)
+            response = self.make_mock_response(['col'], [])
+            response.stream_id = 1
+            rf._set_result(None, connection, None, response)
+            connection.new_continuous_paging_session.assert_called_once()
+
+    def test_exception_in_callback(self):
+        for error in (False, True):
+            with self.subTest(error=error):
+                rf = self.make_response_future(self.make_session())
+                callbacks, errbacks = [Mock(side_effect=ValueError('failed')), Mock()], [Mock(side_effect=ValueError('failed')), Mock()]
+                for callback, errback in zip(callbacks, errbacks):
+                    rf.add_callbacks(callback, errback)
+                rf.send_request()
+
+                with self.assertLogs('cassandra.cluster', 'ERROR'):
+                    rf._set_result(None, None, None, ValueError('response') if error else self.make_mock_response(['col'], []))
+                for callback, errback in zip(callbacks, errbacks):
+                    self.assertEqual((callback.call_count, errback.call_count), (0, 1) if error else (1, 0))
 
     def test_multiple_callbacks(self):
         session = self.make_session()
