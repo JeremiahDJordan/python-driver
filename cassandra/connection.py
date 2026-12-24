@@ -621,7 +621,6 @@ class _ConnectionIOBuffer(object):
     _io_buffer = None
     _cql_frame_buffer = None
     _connection = None
-    _segment_consumed = False
 
     def __init__(self, connection):
         self._io_buffer = io.BytesIO()
@@ -643,16 +642,6 @@ class _ConnectionIOBuffer(object):
     @property
     def is_checksumming_enabled(self):
         return self._connection._is_checksumming_enabled
-
-    @property
-    def has_consumed_segment(self):
-        return self._segment_consumed
-
-    def readable_io_bytes(self):
-        return self.io_buffer.tell()
-
-    def readable_cql_frame_bytes(self):
-        return self.cql_frame_buffer.tell()
 
     def reset_io_buffer(self):
         self._io_buffer = io.BytesIO(self._io_buffer.read())
@@ -738,6 +727,11 @@ class Connection(object):
 
     _current_frame = None
 
+    # Accumulates payloads for a multi-segment message (self-contained segments may arrive in between).
+    _message_parts = None
+    _message_parts_length = 0
+    _message_parts_frame = None
+
     _socket = None
 
     _socket_impl = socket
@@ -778,6 +772,7 @@ class Connection(object):
         self._push_watchers = defaultdict(set)
         self._requests = {}
         self._io_buffer = _ConnectionIOBuffer(self)
+        self._message_parts = []
         self._continuous_paging_sessions = {}
         self._socket_writable = True
         self.orphaned_request_ids = set()
@@ -1160,79 +1155,115 @@ class Connection(object):
         self._push_watchers = {}
 
     @defunct_on_error
-    def _read_frame_header(self):
-        buf = self._io_buffer.cql_frame_buffer.getvalue()
-        pos = len(buf)
-        if pos:
-            version = buf[0] & PROTOCOL_VERSION_MASK
-            if version not in ProtocolVersion.SUPPORTED_VERSIONS:
-                raise ProtocolError("This version of the driver does not support protocol version %d" % version)
-            frame_header = frame_header_v3 if version >= 3 else frame_header_v1_v2
-            # this frame header struct is everything after the version byte
-            header_size = frame_header.size + 1
-            if pos >= header_size:
-                flags, stream, op, body_len = frame_header.unpack_from(buf, 1)
-                if body_len < 0:
-                    raise ProtocolError("Received negative body length: %r" % body_len)
-                self._current_frame = _Frame(version, flags, stream, op, header_size, body_len + header_size)
-        return pos
+    def _read_frame_header(self, buf):
+        header = buf.read(frame_header_v3.size + 1)
+        if not header:
+            return None
+        version = header[0] & PROTOCOL_VERSION_MASK
+        if version not in ProtocolVersion.SUPPORTED_VERSIONS:
+            raise ProtocolError("This version of the driver does not support protocol version %d" % version)
+        frame_header = frame_header_v3 if version >= 3 else frame_header_v1_v2
+        # this frame header struct is everything after the version byte
+        header_size = frame_header.size + 1
+        if len(header) >= header_size:
+            flags, stream, op, body_len = frame_header.unpack_from(header, 1)
+            if body_len < 0:
+                raise ProtocolError("Received negative body length: %r" % body_len)
+            return _Frame(version, flags, stream, op, header_size, body_len + header_size)
 
-    @defunct_on_error
-    def _process_segment_buffer(self):
-        readable_bytes = self._io_buffer.readable_io_bytes()
-        if readable_bytes >= self._segment_codec.header_length_with_crc:
-            try:
-                self._io_buffer.io_buffer.seek(0)
-                segment_header = self._segment_codec.decode_header(self._io_buffer.io_buffer)
-
-                if readable_bytes >= segment_header.segment_length:
-                    segment = self._segment_codec.decode(self._iobuf, segment_header)
-                    self._io_buffer._segment_consumed = True
-                    self._io_buffer.cql_frame_buffer.write(segment.payload)
-                else:
-                    # not enough data to read the segment. reset the buffer pointer at the
-                    # beginning to not lose what we previously read (header).
-                    self._io_buffer._segment_consumed = False
-                    self._io_buffer.io_buffer.seek(0)
-            except CrcException as exc:
-                # re-raise an exception that inherits from ConnectionException
-                raise CrcMismatchException(str(exc), self.endpoint)
-        else:
-            self._io_buffer._segment_consumed = False
-
-    def process_io_buffer(self):
-        while True:
-            if self._is_checksumming_enabled and self._io_buffer.readable_io_bytes():
-                self._process_segment_buffer()
-                self._io_buffer.reset_io_buffer()
-
-            if self._is_checksumming_enabled and not self._io_buffer.has_consumed_segment:
-                # We couldn't read an entire segment from the io buffer, so return
-                # control to allow more bytes to be read off the wire
-                return
-
+    def _process_cql_frame_buffer(self):
+        buf = self._io_buffer.cql_frame_buffer
+        end = buf.tell()
+        pos = 0
+        while pos < end and not self.is_defunct:
             if not self._current_frame:
-                pos = self._read_frame_header()
-            else:
-                pos = self._io_buffer.readable_cql_frame_bytes()
+                buf.seek(pos)
+                self._current_frame = self._read_frame_header(buf)
 
-            if not self._current_frame or pos < self._current_frame.end_pos:
-                if self._is_checksumming_enabled and self._io_buffer.readable_io_bytes():
-                    # We have a multi-segments message, and we need to read more
-                    # data to complete the current cql frame
-                    continue
-
+            frame = self._current_frame
+            if not frame or end - pos < frame.end_pos:
                 # we don't have a complete header yet, or we
                 # already saw a header, but we don't have a
                 # complete message yet
+                break
+
+            buf.seek(pos + frame.body_offset)
+            msg = buf.read(frame.end_pos - frame.body_offset)
+            pos += frame.end_pos
+            self._current_frame = None
+            self.process_msg(frame, msg)
+            if buf is not self._io_buffer.cql_frame_buffer:
+                # process_msg enabled checksumming and moved remaining bytes to the new io_buffer
                 return
+
+        if pos:
+            buf.seek(pos)
+            self._io_buffer.reset_cql_frame_buffer()
+        else:
+            buf.seek(end)
+
+    def _process_message_parts(self):
+        parts = self._message_parts
+        self._message_parts_length += len(parts[-1])
+        if not self._message_parts_frame:
+            parts[:] = [b''.join(parts)]
+            self._message_parts_frame = self._read_frame_header(io.BytesIO(parts[0]))
+
+        frame = self._message_parts_frame
+        if not frame or self._message_parts_length < frame.end_pos:
+            return
+        if self._message_parts_length > frame.end_pos:
+            raise ProtocolError("Received more data than the length of a message in several segments")
+
+        # avoid copying parts[0] when stripping the frame header
+        parts[0] = memoryview(parts[0])[frame.body_offset:]
+        msg = b''.join(parts)
+        parts.clear()
+        self._message_parts_length = 0
+        self._message_parts_frame = None
+        self.process_msg(frame, msg)
+
+    @defunct_on_error
+    def _process_segment_buffer(self):
+        buf = self._io_buffer.io_buffer
+        end = buf.tell()
+        pos = 0
+        buf.seek(0)
+        try:
+            while end - pos >= self._segment_codec.header_length_with_crc and not self.is_defunct:
+                segment_header = self._segment_codec.decode_header(buf)
+                if end - pos < segment_header.segment_length:
+                    break
+                segment = self._segment_codec.decode(buf, segment_header)
+                pos = buf.tell()
+                if segment.is_self_contained:
+                    self._io_buffer.cql_frame_buffer.write(segment.payload)
+                    self._process_cql_frame_buffer()
+                    if self._io_buffer.cql_frame_buffer.tell() and not self.is_defunct:
+                        raise ProtocolError("Received an incomplete message in a self-contained segment")
+                else:
+                    self._message_parts.append(segment.payload)
+                    del segment  # release reference to the last payload before joining and processing
+                    self._process_message_parts()
+        except CrcException as exc:
+            # re-raise an exception that inherits from ConnectionException
+            raise CrcMismatchException(str(exc), self.endpoint)
+        finally:
+            if pos:
+                buf.seek(pos)
+                self._io_buffer.reset_io_buffer()
             else:
-                frame = self._current_frame
-                self._io_buffer.cql_frame_buffer.seek(frame.body_offset)
-                msg = self._io_buffer.cql_frame_buffer.read(frame.end_pos - frame.body_offset)
-                self.process_msg(frame, msg)
-                self._io_buffer.reset_cql_frame_buffer()
-                self._current_frame = None
+                buf.seek(end)
+
+    def process_io_buffer(self):
+        if self.is_defunct:
+            return
+
+        if not self._is_checksumming_enabled:
+            self._process_cql_frame_buffer()
+
+        if self._is_checksumming_enabled:
+            self._process_segment_buffer()
 
     @defunct_on_error
     def process_msg(self, header, body):
@@ -1271,8 +1302,11 @@ class Connection(object):
             response = decoder(header.version, self.user_type_map, stream_id,
                                header.flags, header.opcode, body, self.decompressor, result_metadata)
         except Exception as exc:
-            log.exception("Error decoding response from Cassandra. "
-                          "%s; buffer: %r", header, self._iobuf.getvalue())
+            if self._is_checksumming_enabled:
+                log.exception("Error decoding response from Cassandra. %s", header)
+            else:
+                log.exception("Error decoding response from Cassandra. "
+                              "%s; body: %r", header, body)
             if callback is not None:
                 callback(exc)
             self.defunct(exc)
