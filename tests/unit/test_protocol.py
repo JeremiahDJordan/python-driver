@@ -23,7 +23,7 @@ from unittest.mock import Mock, patch
 
 from cassandra import DriverException, ProtocolVersion, UnsupportedOperation
 from cassandra.cython_deps import HAVE_CYTHON
-from cassandra.cqltypes import TimeUUIDType, UserType, UTF8Type, UUIDType
+from cassandra.cqltypes import Int32Type, TimeUUIDType, UserType, UTF8Type, UUIDType
 from cassandra.protocol import (
     ProtocolHandler, ResultMessage, write_int, write_value,
     PrepareMessage, QueryMessage, ExecuteMessage, UnsupportedOperation,
@@ -273,3 +273,19 @@ class DecodeUUIDTest(unittest.TestCase):
 
         custom_type = type('TimeUUIDType', (TimeUUIDType,), {'deserialize': staticmethod(lambda byts, protocol_version: 'custom')})
         self.assertEqual(self.decode(custom_type, uuid.uuid1().bytes), 'custom')
+
+
+class DecodeUserTypeTest(unittest.TestCase):
+
+    def test_user_type_with_name_of_type_class(self):
+        for name in ('address', 'UTF8Type', 'LongType', 'ListType'):
+            with self.subTest(name=name):
+                user_type = UserType.make_udt_class('ks', name, ('street', 'number'), (UTF8Type, Int32Type))
+                body = BytesIO()
+                for i in (2, 4, 1, 1):  # rows result, no metadata, 1 column, 1 row
+                    write_int(body, i)
+                write_value(body, user_type.serialize(('Main', 7), 4))
+                metadata = [('ks', 'table', 'column', user_type)]
+                message = ProtocolHandler.decode_message(4, {}, 0, 0, ResultMessage.opcode, body.getvalue(), None, metadata)
+                value = message.parsed_rows[0][0]
+                self.assertEqual((type(value).__name__, value.street, value.number), (name, 'Main', 7))

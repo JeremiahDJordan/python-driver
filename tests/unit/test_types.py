@@ -16,6 +16,7 @@
 import unittest
 
 import datetime
+import struct
 import tempfile
 import time
 import uuid
@@ -29,7 +30,7 @@ from cassandra.cqltypes import (
     cql_typename, int8_pack, int64_pack, lookup_casstype,
     lookup_casstype_simple, parse_casstype_args,
     int32_pack, Int32Type, ListType, MapType, VectorType,
-    FloatType
+    FloatType, UserType
 )
 from cassandra.encoder import cql_quote
 from cassandra.pool import Host
@@ -533,6 +534,13 @@ class VectorTests(unittest.TestCase):
         ctype_four = parse_casstype_args("org.apache.cassandra.db.marshal.VectorType(org.apache.cassandra.db.marshal.IntegerType, 4)")
         with self.assertRaisesRegex(ValueError, "Additional bytes remaining after vector deserialization completed"):
             ctype_four.deserialize(ctype_five_bytes, 0)
+
+    def test_vector_after_user_type_with_name_of_element_type(self):
+        UserType.make_udt_class('ks', 'LongType', ('street', 'number'), (UTF8Type, Int32Type))
+        vector = lookup_casstype('org.apache.cassandra.db.marshal.VectorType(org.apache.cassandra.db.marshal.LongType, 2)')
+        data = struct.pack('>qq', 1, 2)
+        self.assertEqual(vector.serialize([1, 2], 4), data)
+        self.assertEqual(vector.deserialize(data, 4), [1, 2])
 
 
 ZERO = datetime.timedelta(0)
