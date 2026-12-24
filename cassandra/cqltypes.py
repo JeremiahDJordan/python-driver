@@ -1000,14 +1000,15 @@ class UserType(TupleType):
 
         instance = cls._cache.get((keyspace, udt_name))
         if not instance or instance.fieldnames != field_names or instance.subtypes != field_types:
-            instance = type(udt_name, (cls,), {'subtypes': field_types,
-                                               'cassname': cls.cassname,
-                                               'typename': udt_name,
-                                               'fieldnames': field_names,
-                                               'keyspace': keyspace,
-                                               'mapped_class': None,
-                                               'tuple_type': cls._make_registered_udt_namedtuple(keyspace, udt_name,
-                                                                                                 field_names)})
+            # bypass CassandraTypeType.__new__ so a UDT cannot overwrite a built-in type of the same name
+            instance = type.__new__(CassandraTypeType, udt_name, (cls,), {
+                'subtypes': field_types,
+                'cassname': cls.cassname,
+                'typename': udt_name,
+                'fieldnames': field_names,
+                'keyspace': keyspace,
+                'mapped_class': None,
+                'tuple_type': cls._make_registered_udt_namedtuple(keyspace, udt_name, field_names)})
             cls._cache[(keyspace, udt_name)] = instance
         return instance
 
