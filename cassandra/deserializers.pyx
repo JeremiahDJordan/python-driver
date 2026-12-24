@@ -480,7 +480,10 @@ cpdef Deserializer find_deserializer(cqltype):
     """Find a deserializer for a cqltype"""
     name = 'Des' + cqltype.__name__
 
-    if name in globals():
+    if issubclass(cqltype, cqltypes.UserType):
+        # UserType subclasses take the UDT name (which may match a built-in type) and subclass TupleType, so check first
+        cls = DesUserType
+    elif name in globals():
         cls = classes[name]
     elif issubclass(cqltype, cqltypes.ListType):
         cls = DesListType
@@ -488,9 +491,6 @@ cpdef Deserializer find_deserializer(cqltype):
         cls = DesSetType
     elif issubclass(cqltype, cqltypes.MapType):
         cls = DesMapType
-    elif issubclass(cqltype, cqltypes.UserType):
-        # UserType is a subclass of TupleType, so should precede it
-        cls = DesUserType
     elif issubclass(cqltype, cqltypes.TupleType):
         cls = DesTupleType
     elif issubclass(cqltype, cqltypes.DynamicCompositeType):

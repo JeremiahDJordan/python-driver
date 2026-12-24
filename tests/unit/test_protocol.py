@@ -15,11 +15,14 @@
 # limitations under the License.
 
 import unittest
+from io import BytesIO
 
 from unittest.mock import Mock
 
 from cassandra import ProtocolVersion, UnsupportedOperation
+from cassandra.cqltypes import Int32Type, UserType, UTF8Type
 from cassandra.protocol import (
+    ProtocolHandler, ResultMessage, write_int, write_value,
     PrepareMessage, QueryMessage, ExecuteMessage, UnsupportedOperation,
     _PAGING_OPTIONS_FLAG, _WITH_SERIAL_CONSISTENCY_FLAG,
     _PAGE_SIZE_FLAG, _WITH_PAGING_STATE_FLAG,
@@ -229,3 +232,19 @@ class MessageTest(unittest.TestCase):
              (b'\x00\x03',),
              (b'\x00\x00\x00\x80',), (b'\x00\x02',), (b'ks',))
         )
+
+
+class DecodeUserTypeTest(unittest.TestCase):
+
+    def test_user_type_with_name_of_type_class(self):
+        for name in ('address', 'UTF8Type', 'LongType', 'ListType'):
+            with self.subTest(name=name):
+                user_type = UserType.make_udt_class('ks', name, ('street', 'number'), (UTF8Type, Int32Type))
+                body = BytesIO()
+                for i in (2, 4, 1, 1):  # rows result, no metadata, 1 column, 1 row
+                    write_int(body, i)
+                write_value(body, user_type.serialize(('Main', 7), 4))
+                metadata = [('ks', 'table', 'column', user_type)]
+                message = ProtocolHandler.decode_message(4, {}, 0, 0, ResultMessage.opcode, body.getvalue(), None, metadata)
+                value = message.parsed_rows[0][0]
+                self.assertEqual((type(value).__name__, value.street, value.number), (name, 'Main', 7))
