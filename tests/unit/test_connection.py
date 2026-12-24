@@ -23,10 +23,12 @@ from cassandra import OperationTimedOut
 from cassandra.cluster import Cluster
 from cassandra.connection import (Connection, HEADER_DIRECTION_TO_CLIENT, ProtocolError,
                                   locally_supported_compressions, ConnectionHeartbeat, _Frame, Timer, TimerManager,
-                                  ConnectionException, DefaultEndPoint)
+                                  ConnectionException, DefaultEndPoint, CrcMismatchException,
+                                  segment_codec_lz4, segment_codec_no_compression)
 from cassandra.marshal import uint8_pack, uint32_pack, int32_pack
 from cassandra.protocol import (write_stringmultimap, write_int, write_string,
-                                SupportedMessage, ProtocolHandler)
+                                SupportedMessage, ReadyMessage, ProtocolHandler)
+from cassandra.segment import Segment
 
 from tests.util import wait_until
 
@@ -72,6 +74,21 @@ class ConnectionTest(unittest.TestCase):
 
     def make_msg(self, header, body=""):
         return header + uint32_pack(len(body)) + body
+
+    def make_checksumming_connection(self, codec):
+        c = self.make_connection()
+        c._enable_checksumming()
+        c._segment_codec = codec
+        c.defunct = Mock()
+        received = []
+        c.process_msg = lambda frame, body: received.append((frame.stream, body))
+        return c, received
+
+    def make_segment(self, codec, *messages):
+        buf = BytesIO()
+        codec.encode(buf, b''.join(self.make_msg(self.make_header_prefix(SupportedMessage, version=5, stream_id=stream_id), body)
+                                   for stream_id, body in messages))
+        return buf.getvalue()
 
     def test_connection_endpoint(self):
         endpoint = DefaultEndPoint('1.2.3.4')
@@ -122,6 +139,224 @@ class ConnectionTest(unittest.TestCase):
         c.defunct.assert_called_once_with(ANY)
         args, kwargs = c.defunct.call_args
         self.assertIsInstance(args[0], ProtocolError)
+
+    def test_read_ending_inside_segment(self):
+        self._check_read_ending_inside_segment(segment_codec_no_compression)
+
+    @unittest.skipUnless(segment_codec_lz4, 'lz4 not installed')
+    def test_read_ending_inside_segment_with_compression(self):
+        self._check_read_ending_inside_segment(segment_codec_lz4)
+
+    def _check_read_ending_inside_segment(self, codec):
+        # with compression, b'b' * 50 compresses while b'body' is sent uncompressed
+        for body in (b'b' * 50, b'body'):
+            segment = self.make_segment(codec, (1, body))
+            for split in range(1, len(segment)):
+                with self.subTest(body=body, split=split):
+                    c, received = self.make_checksumming_connection(codec)
+                    c._iobuf.write(segment[:split])
+                    c.process_io_buffer()
+                    self.assertEqual(received, [])
+
+                    c._iobuf.write(segment[split:])
+                    c.process_io_buffer()
+                    c.defunct.assert_not_called()
+                    self.assertEqual(received, [(1, body)])
+
+    def test_complete_segment_processed_before_rest_of_next(self):
+        codec = segment_codec_no_compression
+        first = self.make_segment(codec, (1, b'a'), (2, b'b'))
+        second = self.make_segment(codec, (3, b'c'))
+        c, received = self.make_checksumming_connection(codec)
+
+        c._iobuf.write(first + second[:10])
+        c.process_io_buffer()
+        self.assertEqual(received, [(1, b'a'), (2, b'b')])
+
+        c._iobuf.write(second[10:])
+        c.process_io_buffer()
+        self.assertEqual(received, [(1, b'a'), (2, b'b'), (3, b'c')])
+
+    def test_segment_read_after_ready_message(self):
+        ready = self.make_msg(self.make_header_prefix(ReadyMessage, version=5), b'')
+        data = ready + self.make_segment(segment_codec_no_compression, (1, self.make_options_body()))
+
+        # include len(data) to also cover everything arriving in a single read
+        for split in range(1, len(data) + 1):
+            with self.subTest(split=split):
+                c = self.make_connection()
+                c.protocol_version = 5
+                c._compressor = None  # normally set when handling OPTIONS
+                c.defunct = Mock()
+                callback = Mock()
+                c._requests = {0: (c._handle_startup_response, ProtocolHandler.decode_message, None),
+                               1: (callback, ProtocolHandler.decode_message, None)}
+                for part in (data[:split], data[split:]):
+                    c._iobuf.write(part)
+                    c.process_io_buffer()
+
+                c.defunct.assert_not_called()
+                callback.assert_called_once()
+                self.assertIsInstance(callback.call_args[0][0], SupportedMessage)
+
+    def test_message_in_several_segments(self):
+        message = self.make_msg(self.make_header_prefix(SupportedMessage, version=5, stream_id=1), b'body')
+        codec = segment_codec_no_compression
+
+        # small part_length values also split the frame header across segments
+        for part_length in range(1, len(message)):
+            with self.subTest(part_length=part_length):
+                c, received = self.make_checksumming_connection(codec)
+                for i in range(0, len(message), part_length):
+                    self.assertEqual(received, [])
+                    codec._encode_segment(c._iobuf, message[i:i + part_length], False)
+                    c.process_io_buffer()
+                c.defunct.assert_not_called()
+                self.assertEqual(received, [(1, b'body')])
+
+    def test_self_contained_segment_inside_message(self):
+        codec = segment_codec_no_compression
+        first_body = b'a' * 100
+        first = self.make_msg(self.make_header_prefix(SupportedMessage, version=5, stream_id=1), first_body)
+
+        # test interleaved payloads both shorter and longer than the outer message
+        for second_body in (b'b', b'b' * 200):
+            # split the outer message both inside and after its frame header
+            for part_length in (5, 50):
+                with self.subTest(second_length=len(second_body), part_length=part_length):
+                    c, received = self.make_checksumming_connection(codec)
+                    codec._encode_segment(c._iobuf, first[:part_length], False)
+                    c._iobuf.write(self.make_segment(codec, (2, second_body)))
+                    c.process_io_buffer()
+                    self.assertEqual(received, [(2, second_body)])
+
+                    codec._encode_segment(c._iobuf, first[part_length:], False)
+                    c.process_io_buffer()
+                    c.defunct.assert_not_called()
+                    self.assertEqual(received, [(2, second_body), (1, first_body)])
+
+    def test_empty_first_part_of_message(self):
+        codec = segment_codec_no_compression
+        message = self.make_msg(self.make_header_prefix(SupportedMessage, version=5, stream_id=1), b'body')
+        c, received = self.make_checksumming_connection(codec)
+
+        for part in (b'', message):
+            codec._encode_segment(c._iobuf, part, False)
+            c.process_io_buffer()
+
+        c.defunct.assert_not_called()
+        self.assertEqual(received, [(1, b'body')])
+
+    def test_incomplete_message_in_self_contained_segment(self):
+        codec = segment_codec_no_compression
+        first = self.make_msg(self.make_header_prefix(SupportedMessage, version=5, stream_id=1), b'one')
+        second = self.make_msg(self.make_header_prefix(SupportedMessage, version=5, stream_id=2), b'two')
+        c, received = self.make_checksumming_connection(codec)
+
+        codec._encode_segment(c._iobuf, first + second[:9], True)
+        c.process_io_buffer()
+
+        self.assertEqual(received, [(1, b'one')])
+        self.assertIsInstance(c.defunct.call_args[0][0], ProtocolError)
+
+    def make_data(self, version, *messages):
+        if version == 5:
+            return b''.join(self.make_segment(segment_codec_no_compression, message) for message in messages)
+        return b''.join(self.make_msg(self.make_header_prefix(SupportedMessage, version=version, stream_id=stream_id), body)
+                        for stream_id, body in messages)
+
+    def make_closable_connection(self, version):
+        c = self.make_connection()
+        c.close = Mock()
+        if version == 5:
+            c._enable_checksumming()
+        return c
+
+    def test_nothing_processed_once_defunct(self):
+        for version in (4, 5):
+            with self.subTest(version=version):
+                c = self.make_closable_connection(version)
+                received = []
+
+                def process_msg(frame, body):
+                    received.append(frame.stream)
+                    c.defunct(ProtocolError())
+
+                c.process_msg = process_msg
+                for messages in ([(1, b'a'), (2, b'b')], [(3, b'c')]):
+                    c._iobuf.write(self.make_data(version, *messages))
+                    c.process_io_buffer()
+                self.assertEqual(received, [1])
+
+    def test_messages_processed_once_when_next_segment_is_corrupted(self):
+        c = self.make_closable_connection(5)
+        received = []
+        c.process_msg = lambda frame, body: received.append(frame.stream)
+
+        corrupted = bytearray(self.make_data(5, (2, b'b')))
+        corrupted[-1] ^= 1
+        c._iobuf.write(self.make_data(5, (1, b'a')) + corrupted)
+        c.process_io_buffer()
+        self.assertIsInstance(c.last_error, CrcMismatchException)
+
+        # a reactor may read again before closing the connection
+        c._iobuf.write(self.make_data(5, (3, b'c')))
+        c.process_io_buffer()
+        self.assertEqual(received, [1])
+
+    def test_messages_before_corrupted_segment_are_discarded(self):
+        codec = segment_codec_no_compression
+        c, received = self.make_checksumming_connection(codec)
+        corrupted = bytearray(self.make_segment(codec, (2, b'b')))
+        corrupted[-1] ^= 1
+
+        c._iobuf.write(self.make_segment(codec, (1, b'a')) + corrupted)
+        for _ in range(2):
+            c.process_io_buffer()
+            self.assertIsInstance(c.defunct.call_args[0][0], CrcMismatchException)
+            self.assertEqual(received, [(1, b'a')])
+
+    def test_decoding_error_log_has_no_other_message(self):
+        for version in (4, 5):
+            with self.subTest(version=version):
+                c = self.make_closable_connection(version)
+                decoder = Mock(side_effect=[Mock(spec=SupportedMessage), ValueError('decoding failed')])
+                c._requests = {stream_id: (Mock(), decoder, None) for stream_id in (1, 2, 3)}
+
+                c._iobuf.write(self.make_data(version, (1, b'first'), (2, b'second'), (3, b'third')))
+                with self.assertLogs('cassandra.connection', 'ERROR') as logs:
+                    c.process_io_buffer()
+
+                output = ''.join(logs.output)
+                self.assertIn('stream(2)', output)
+                self.assertIn('decoding failed', output)
+                # body is not logged when checksumming is enabled
+                self.assertEqual('second' in output, version == 4)
+                self.assertNotIn('first', output)
+                self.assertNotIn('third', output)
+
+    def test_segments_read_in_chunks(self):
+        self._check_segments_read_in_chunks(segment_codec_no_compression)
+
+    @unittest.skipUnless(segment_codec_lz4, 'lz4 not installed')
+    def test_segments_read_in_chunks_with_compression(self):
+        self._check_segments_read_in_chunks(segment_codec_lz4)
+
+    def _check_segments_read_in_chunks(self, codec):
+        large_body = b''.join(uint32_pack(i) for i in range(Segment.MAX_PAYLOAD_LENGTH // 2))
+        messages = [(1, b'a' * 100), (2, b''), (3, large_body), (4, b'd'), (5, b'e' * 5000)]
+        data = (self.make_segment(codec, *messages[:2]) + self.make_segment(codec, messages[2]) +
+                self.make_segment(codec, *messages[3:]))
+
+        for chunk_size in (1000, 4096, len(data)):
+            with self.subTest(chunk_size=chunk_size):
+                c, received = self.make_checksumming_connection(codec)
+                for i in range(0, len(data), chunk_size):
+                    c._iobuf.write(data[i:i + chunk_size])
+                    c.process_io_buffer()
+                c.defunct.assert_not_called()
+                self.assertEqual(received, messages)
+                self.assertEqual(c._iobuf.getvalue(), b'')
 
     def test_unsupported_cql_version(self, *args):
         c = self.make_connection()
