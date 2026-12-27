@@ -959,6 +959,9 @@ class Connection(object):
             raise socket.error(sockerr.errno, "Tried connecting to %s. Last error: %s" %
                                ([a[4] for a in addresses], sockerr.strerror or sockerr))
 
+        if af in (socket.AF_INET, socket.AF_INET6):
+            self._socket.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+
         if self.sockopts:
             for args in self.sockopts:
                 self._socket.setsockopt(*args)

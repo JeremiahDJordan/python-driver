@@ -13,6 +13,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import socket
 import unittest
 from io import BytesIO
 import time
@@ -266,6 +267,33 @@ class ConnectionTest(unittest.TestCase):
     def test_set_connection_class(self):
         cluster = Cluster(connection_class='test')
         self.assertEqual('test', cluster.connection_class)
+
+    def test_tcp_nodelay_default(self):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as server:
+            server.bind(('127.0.0.1', 0))
+            server.listen(1)
+            port = server.getsockname()[1]
+
+            c = Connection(DefaultEndPoint('127.0.0.1', port))
+            c._connect_socket()
+            try:
+                self.assertTrue(c._socket.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY))
+            finally:
+                c._socket.close()
+
+    def test_tcp_nodelay_sockopts_override(self):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as server:
+            server.bind(('127.0.0.1', 0))
+            server.listen(1)
+            port = server.getsockname()[1]
+
+            c = Connection(DefaultEndPoint('127.0.0.1', port),
+                           sockopts=[(socket.IPPROTO_TCP, socket.TCP_NODELAY, 0)])
+            c._connect_socket()
+            try:
+                self.assertFalse(c._socket.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY))
+            finally:
+                c._socket.close()
 
 
 @patch('cassandra.connection.ConnectionHeartbeat._raise_if_stopped')
